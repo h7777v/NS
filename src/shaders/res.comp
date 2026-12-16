@@ -1,0 +1,202 @@
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "types.glsl"
+#include "grid.glsl"
+
+layout(local_size_x = 256) in;
+
+shared real3 pressure_drag_shared[gl_WorkGroupSize.x];
+shared real3 viscous_drag_shared[gl_WorkGroupSize.x];
+shared real3 total_drag_shared[gl_WorkGroupSize.x];
+shared real3 velocity_shared[gl_WorkGroupSize.x];
+
+layout(push_constant) uniform GridInfo {Grid grid;};
+
+layout(set = 0, binding = 0) readonly buffer PressureBuffer {
+    real p[];
+};
+
+layout(set = 0, binding = 1) readonly buffer VelocityXBuffer {
+    real vx[];
+};
+
+layout(set = 0, binding = 2) readonly buffer VelocityYBuffer {
+    real vy[];
+};
+
+layout(set = 0, binding = 3) readonly buffer VelocityZBuffer {
+    real vz[];
+};
+
+layout(set = 0, binding = 4) readonly buffer CellTypes {
+    uint cell_type[];
+};
+
+layout(set = 0, binding = 5) writeonly buffer PressureDragBuffer {
+    real3 pda[];
+};
+
+layout(set = 0, binding = 6) writeonly buffer ViscousDragBuffer {
+    real3 vda[];
+};
+
+layout(set = 0, binding = 7) writeonly buffer DragBuffer {
+    real3 tda[];
+};
+
+layout(set = 0, binding = 8) writeonly buffer MaxBuffer {
+    real3 mv[];
+};
+
+real get_velocity_x(uvec3 c){
+    return vx[c.x + c.y * (grid.nx + 1u) + c.z * (grid.nx + 1u) * grid.ny];
+}
+
+real get_velocity_y(uvec3 c){
+    return vy[c.x + c.y * grid.nx + c.z * grid.nx * (grid.ny + 1u)];
+}
+
+real get_velocity_z(uvec3 c){
+    return vz[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny];
+}
+
+real get_pressure(uvec3 c){
+    return p[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny];
+}
+
+real3 get_velocity(uvec3 c){
+    return real(0.5) * real3(
+        get_velocity_x(c) + get_velocity_x(c + uvec3(1u, 0u, 0u)),
+        get_velocity_y(c) + get_velocity_y(c + uvec3(0u, 1u, 0u)),
+        get_velocity_z(c) + get_velocity_z(c + uvec3(0u, 0u, 1u))
+    );
+}
+
+bool is_solid(uvec3 c) {
+    if(c.x >= grid.nx || c.y >= grid.ny || c.z >= grid.nz)return true;
+
+    return cell_type[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny] == CELL_SOLID;
+}
+
+real3 computePressureDragFace(uvec3 c, ivec3 n){
+    real pa = get_pressure(c) * grid.w * grid.w;
+    return -real3(n) * real3(pa, pa, pa);
+}
+
+real3 computePressureDrag(uvec3 c){
+    if(!is_solid(c))return real3(0.0);
+
+    ivec3 xpn = ivec3(1u, 0u, 0u);
+    ivec3 ypn = ivec3(0u, 1u, 0u);
+    ivec3 zpn = ivec3(0u, 0u, 1u);
+    ivec3 xmn = -ivec3(1u, 0u, 0u);
+    ivec3 ymn = -ivec3(0u, 1u, 0u);
+    ivec3 zmn = -ivec3(0u, 0u, 1u);
+
+    uvec3 xp = c + uvec3(xpn);
+    uvec3 yp = c + uvec3(ypn);
+    uvec3 zp = c + uvec3(zpn);
+    uvec3 xm = c + uvec3(xmn);
+    uvec3 ym = c + uvec3(ymn);
+    uvec3 zm = c + uvec3(zmn);
+
+    real3 dragForce = real3(0.0);
+
+    if(!is_solid(xp))dragForce += computePressureDragFace(xp, xpn);
+    if(!is_solid(yp))dragForce += computePressureDragFace(yp, ypn);
+    if(!is_solid(zp))dragForce += computePressureDragFace(zp, zpn);
+    if(!is_solid(xm))dragForce += computePressureDragFace(xm, xmn);
+    if(!is_solid(ym))dragForce += computePressureDragFace(ym, ymn);
+    if(!is_solid(zm))dragForce += computePressureDragFace(zm, zmn);
+
+    return dragForce;
+}
+
+real3 computeViscousDragFace(uvec3 c, ivec3 n){
+    ivec3 p = ivec3(
+        int(!bool(n.x)), 
+        int(!bool(n.y)), 
+        int(!bool(n.z))
+    );
+
+    real3 vp = real3(p) * get_velocity(c);
+
+    return 2 * vp * real3(grid.dv) * real3(grid.w);
+}
+
+real3 computeViscousDrag(uvec3 c){
+    if(!is_solid(c))return real3(0.0);
+
+    ivec3 xpn = ivec3(1u, 0u, 0u);
+    ivec3 ypn = ivec3(0u, 1u, 0u);
+    ivec3 zpn = ivec3(0u, 0u, 1u);
+    ivec3 xmn = -ivec3(1u, 0u, 0u);
+    ivec3 ymn = -ivec3(0u, 1u, 0u);
+    ivec3 zmn = -ivec3(0u, 0u, 1u);
+
+    uvec3 xp = c + uvec3(xpn);
+    uvec3 yp = c + uvec3(ypn);
+    uvec3 zp = c + uvec3(zpn);
+    uvec3 xm = c + uvec3(xmn);
+    uvec3 ym = c + uvec3(ymn);
+    uvec3 zm = c + uvec3(zmn);
+
+    real3 dragForce = real3(0.0);
+
+    if(!is_solid(xp))dragForce += computeViscousDragFace(xp, xpn);
+    if(!is_solid(yp))dragForce += computeViscousDragFace(yp, ypn);
+    if(!is_solid(zp))dragForce += computeViscousDragFace(zp, zpn);
+    if(!is_solid(xm))dragForce += computeViscousDragFace(xm, xmn);
+    if(!is_solid(ym))dragForce += computeViscousDragFace(ym, ymn);
+    if(!is_solid(zm))dragForce += computeViscousDragFace(zm, zmn);
+
+    return dragForce;
+}
+
+void main(){
+    uint i = gl_GlobalInvocationID.x;
+    uint j = gl_LocalInvocationIndex;
+
+    real3 pd;
+    real3 vd;
+    real3 td;
+
+    if(i >= grid.nx * grid.ny * grid.nz){
+        pressure_drag_shared[j] = real3(0.0);
+        viscous_drag_shared[j] = real3(0.0);
+        total_drag_shared[j] = real3(0.0);
+        velocity_shared[j] = real3(0.0);
+    }else{
+        uvec3 c = uvec3(i % grid.nx, (i / grid.nx) % grid.ny, i / (grid.nx * grid.ny));
+
+        pd = computePressureDrag(c);
+        vd = computeViscousDrag(c);
+        td = pd + vd;
+
+        pressure_drag_shared[j] = pd;
+        viscous_drag_shared[j] = vd;
+        total_drag_shared[j] = td;
+        velocity_shared[j] = real3(get_velocity_x(c), get_velocity_y(c), get_velocity_z(c));
+    }
+
+    barrier();
+
+    if(j == 0){
+        pd = real3(0.0);
+        vd = real3(0.0);
+        td = real3(0.0);
+        real3 maxlv = real3(0.0);
+        for(uint e = 0; e < gl_WorkGroupSize.x; e++){
+            pd += pressure_drag_shared[e];
+            vd += viscous_drag_shared[e];
+            td += total_drag_shared[e];
+            maxlv = max(maxlv, abs(velocity_shared[e]));
+        }
+        pda[gl_WorkGroupID.x] = pd;
+        vda[gl_WorkGroupID.x] = vd;
+        tda[gl_WorkGroupID.x] = td;
+        mv[gl_WorkGroupID.x] = maxlv;
+    }
+}

@@ -1,0 +1,194 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "types.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform RangeParams {
+    uint sample_count;
+    uint mode;
+    float density;
+    float cell_size;
+    uint nx;
+    uint ny;
+    uint nz;
+} pc;
+layout(set = 0, binding = 0) readonly buffer Packed { float data[]; };
+layout(set = 0, binding = 1) writeonly buffer Partials { float partial[]; };
+shared float mins[256];
+shared float maxs[256];
+shared uint valids[256];
+shared uint invalids[256];
+shared uint actives[256];
+shared float max_speeds[256];
+shared float pressure_mins[256];
+shared float pressure_maxs[256];
+shared uint nan_values[4][256];
+shared uint inf_values[4][256];
+shared uint first_nan[4][256];
+shared uint first_inf[4][256];
+shared uint zero_values[4][256];
+shared uint first_zero[4][256];
+
+bool bad_float(float value) {
+    return (floatBitsToUint(value) & 0x7f800000u) == 0x7f800000u;
+}
+
+uint cell_base(ivec3 c, uvec3 dims) {
+    c = clamp(c, ivec3(0), ivec3(dims) - 1);
+    return (uint(c.x) + uint(c.y) * dims.x + uint(c.z) * dims.x * dims.y) * 5u;
+}
+
+bool velocity_at(ivec3 c, uvec3 dims, out vec3 velocity) {
+    uint base = cell_base(c, dims);
+    velocity = vec3(data[base], data[base + 1u], data[base + 2u]);
+    return !bad_float(velocity.x) && !bad_float(velocity.y) && !bad_float(velocity.z);
+}
+
+float derived_value(uint id, uint mode, uvec3 dims, out bool valid) {
+    ivec3 c = ivec3(int(id % dims.x), int((id / dims.x) % dims.y), int(id / (dims.x * dims.y)));
+    uint base = id * 5u;
+    valid = true;
+    if (mode == 5u) {
+        uint ref_base = cell_base(ivec3(0, c.y, c.z), dims);
+        float speed = data[ref_base];
+        float pressure = data[ref_base + 3u];
+        if (bad_float(speed) || bad_float(pressure) || bad_float(data[base + 3u])) { valid = false; return 0.0; }
+        float dynamic_pressure = 0.5 * pc.density * speed * speed;
+        if (!(dynamic_pressure > 1.0e-20)) { valid = false; return 0.0; }
+        return (data[base + 3u] - pressure) / dynamic_pressure;
+    }
+
+    ivec3 lo_x = max(c - ivec3(1,0,0), ivec3(0));
+    ivec3 hi_x = min(c + ivec3(1,0,0), ivec3(dims) - 1);
+    ivec3 lo_y = max(c - ivec3(0,1,0), ivec3(0));
+    ivec3 hi_y = min(c + ivec3(0,1,0), ivec3(dims) - 1);
+    ivec3 lo_z = max(c - ivec3(0,0,1), ivec3(0));
+    ivec3 hi_z = min(c + ivec3(0,0,1), ivec3(dims) - 1);
+    vec3 vx0, vx1, vy0, vy1, vz0, vz1;
+    if (!velocity_at(lo_x,dims,vx0) || !velocity_at(hi_x,dims,vx1) ||
+        !velocity_at(lo_y,dims,vy0) || !velocity_at(hi_y,dims,vy1) ||
+        !velocity_at(lo_z,dims,vz0) || !velocity_at(hi_z,dims,vz1)) { valid = false; return 0.0; }
+    float dx = max(float(hi_x.x - lo_x.x) * pc.cell_size, pc.cell_size);
+    float dy = max(float(hi_y.y - lo_y.y) * pc.cell_size, pc.cell_size);
+    float dz = max(float(hi_z.z - lo_z.z) * pc.cell_size, pc.cell_size);
+    float wx = (vz1.y - vz0.y) / dz - (vy1.z - vy0.z) / dy;
+    float wy = (vx1.z - vx0.z) / dx - (vz1.x - vz0.x) / dz;
+    float wz = (vy1.x - vy0.x) / dy - (vx1.y - vx0.y) / dx;
+    return length(vec3(wx, wy, wz));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint id = gl_GlobalInvocationID.x;
+    float lo = 3.402823e38;
+    float hi = -3.402823e38;
+    float pressure_lo = 3.402823e38;
+    float pressure_hi = -3.402823e38;
+    uint valid = 0u;
+    uint invalid = 0u;
+    uint moving_count = 0u;
+    float max_speed = 0.0;
+    for (uint field = 0u; field < 4u; ++field) {
+        nan_values[field][lane] = 0u;
+        inf_values[field][lane] = 0u;
+        first_nan[field][lane] = 0xffffffffu;
+        first_inf[field][lane] = 0xffffffffu;
+        zero_values[field][lane] = 0u;
+        first_zero[field][lane] = 0xffffffffu;
+    }
+    if (id < pc.sample_count) {
+        uint base = id * 5u;
+        vec3 v = vec3(data[base], data[base + 1u], data[base + 2u]);
+        float pressure = data[base + 3u];
+        float fields[4] = float[4](v.x, v.y, v.z, pressure);
+        bool bad_any = false;
+        for (uint field = 0u; field < 4u; ++field) {
+            uint bits = floatBitsToUint(fields[field]);
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                bad_any = true;
+                if ((bits & 0x007fffffu) != 0u) {
+                    nan_values[field][lane] = 1u;
+                    first_nan[field][lane] = id;
+                } else {
+                    inf_values[field][lane] = 1u;
+                    first_inf[field][lane] = id;
+                }
+            } else if ((bits & 0x7fffffffu) == 0u) {
+                zero_values[field][lane] = 1u;
+                first_zero[field][lane] = id;
+            }
+        }
+        if (bad_any) invalid = 1u;
+
+        if (uint(round(data[base + 4u])) == 0u) {
+            float speed = length(v);
+            if (!bad_float(pressure)) {
+                pressure_lo = pressure;
+                pressure_hi = pressure;
+            }
+            uvec3 dims = uvec3(pc.nx, pc.ny, pc.nz);
+            bool value_valid = true;
+            float value = pc.mode == 1u ? v.x : pc.mode == 2u ? v.y : pc.mode == 3u ? v.z :
+                          pc.mode == 4u ? pressure : pc.mode == 5u || pc.mode == 6u ?
+                          derived_value(id, pc.mode, dims, value_valid) : speed;
+            if (value_valid && !bad_float(value)) {
+                lo = value;
+                hi = value;
+                valid = 1u;
+            }
+            if (!bad_float(speed)) {
+                moving_count = uint(speed > 1.0e-8);
+                max_speed = speed;
+            }
+        }
+    }
+    mins[lane] = lo;
+    maxs[lane] = hi;
+    valids[lane] = valid;
+    invalids[lane] = invalid;
+    actives[lane] = moving_count;
+    max_speeds[lane] = max_speed;
+    pressure_mins[lane] = pressure_lo;
+    pressure_maxs[lane] = pressure_hi;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            mins[lane] = min(mins[lane], mins[lane + stride]);
+            maxs[lane] = max(maxs[lane], maxs[lane + stride]);
+            valids[lane] += valids[lane + stride];
+            invalids[lane] += invalids[lane + stride];
+            actives[lane] += actives[lane + stride];
+            max_speeds[lane] = max(max_speeds[lane], max_speeds[lane + stride]);
+            pressure_mins[lane] = min(pressure_mins[lane], pressure_mins[lane + stride]);
+            pressure_maxs[lane] = max(pressure_maxs[lane], pressure_maxs[lane + stride]);
+            for (uint field = 0u; field < 4u; ++field) {
+                nan_values[field][lane] += nan_values[field][lane + stride];
+                inf_values[field][lane] += inf_values[field][lane + stride];
+                first_nan[field][lane] = min(first_nan[field][lane], first_nan[field][lane + stride]);
+                first_inf[field][lane] = min(first_inf[field][lane], first_inf[field][lane + stride]);
+                zero_values[field][lane] += zero_values[field][lane + stride];
+                first_zero[field][lane] = min(first_zero[field][lane], first_zero[field][lane + stride]);
+            }
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        uint partial_base = gl_WorkGroupID.x * 32u;
+        partial[partial_base] = mins[0];
+        partial[partial_base + 1u] = maxs[0];
+        partial[partial_base + 2u] = float(valids[0]);
+        partial[partial_base + 3u] = float(invalids[0]);
+        partial[partial_base + 4u] = float(actives[0]);
+        partial[partial_base + 5u] = max_speeds[0];
+        partial[partial_base + 22u] = pressure_mins[0];
+        partial[partial_base + 23u] = pressure_maxs[0];
+        for (uint field = 0u; field < 4u; ++field) {
+            partial[partial_base + 6u + field] = float(nan_values[field][0]);
+            partial[partial_base + 10u + field] = float(inf_values[field][0]);
+            partial[partial_base + 14u + field] = uintBitsToFloat(first_nan[field][0]);
+            partial[partial_base + 18u + field] = uintBitsToFloat(first_inf[field][0]);
+            partial[partial_base + 24u + field] = float(zero_values[field][0]);
+            partial[partial_base + 28u + field] = uintBitsToFloat(first_zero[field][0]);
+        }
+    }
+}

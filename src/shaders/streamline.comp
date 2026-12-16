@@ -1,0 +1,117 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "types.glsl"
+#include "grid.glsl"
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Params { Grid grid; uint seeds_x; uint seeds_y; uint steps; float step_cells; uint mode; };
+layout(set = 0, binding = 0) readonly buffer VelocityXBuffer { real velocity_x[]; };
+layout(set = 0, binding = 1) readonly buffer VelocityYBuffer { real velocity_y[]; };
+layout(set = 0, binding = 2) readonly buffer VelocityZBuffer { real velocity_z[]; };
+layout(set = 0, binding = 3) readonly buffer PressureBuffer { real pressure[]; };
+layout(set = 0, binding = 4) readonly buffer CellTypes { uint cell_type[]; };
+layout(set = 0, binding = 5) writeonly buffer StreamlinePoints { float points[]; };
+
+real fetch_velocity(uint axis, ivec3 c) {
+    if (axis == 0u) {
+        c = clamp(c, ivec3(0), ivec3(int(grid.nx), int(grid.ny) - 1, int(grid.nz) - 1));
+        return velocity_x[uint(c.x) + uint(c.y) * (grid.nx + 1u) + uint(c.z) * (grid.nx + 1u) * grid.ny];
+    }
+    if (axis == 1u) {
+        c = clamp(c, ivec3(0), ivec3(int(grid.nx) - 1, int(grid.ny), int(grid.nz) - 1));
+        return velocity_y[uint(c.x) + uint(c.y) * grid.nx + uint(c.z) * grid.nx * (grid.ny + 1u)];
+    }
+    c = clamp(c, ivec3(0), ivec3(int(grid.nx) - 1, int(grid.ny) - 1, int(grid.nz)));
+    return velocity_z[uint(c.x) + uint(c.y) * grid.nx + uint(c.z) * grid.nx * grid.ny];
+}
+
+bool bad_real(real value) {
+#ifdef NS_FP64
+    uvec2 bits = unpackDouble2x32(value);
+    return (bits.y & 0x7ff00000u) == 0x7ff00000u;
+#else
+    return (floatBitsToUint(value) & 0x7f800000u) == 0x7f800000u;
+#endif
+}
+
+real sample_velocity(uint axis, vec3 q) {
+    vec3 p = q;
+    ivec3 hi;
+    if (axis == 0u) p += vec3(0.5, 0.0, 0.0);
+    else if (axis == 1u) p += vec3(0.0, 0.5, 0.0);
+    else p += vec3(0.0, 0.0, 0.5);
+    ivec3 lo = ivec3(floor(p));
+    hi = lo + ivec3(1);
+    vec3 f = fract(p);
+    real c000 = fetch_velocity(axis, ivec3(lo.x, lo.y, lo.z));
+    real c100 = fetch_velocity(axis, ivec3(hi.x, lo.y, lo.z));
+    real c010 = fetch_velocity(axis, ivec3(lo.x, hi.y, lo.z));
+    real c110 = fetch_velocity(axis, ivec3(hi.x, hi.y, lo.z));
+    real c001 = fetch_velocity(axis, ivec3(lo.x, lo.y, hi.z));
+    real c101 = fetch_velocity(axis, ivec3(hi.x, lo.y, hi.z));
+    real c011 = fetch_velocity(axis, ivec3(lo.x, hi.y, hi.z));
+    real c111 = fetch_velocity(axis, ivec3(hi.x, hi.y, hi.z));
+    real x00 = mix(c000, c100, real(f.x));
+    real x10 = mix(c010, c110, real(f.x));
+    real x01 = mix(c001, c101, real(f.x));
+    real x11 = mix(c011, c111, real(f.x));
+    return mix(mix(x00, x10, real(f.y)), mix(x01, x11, real(f.y)), real(f.z));
+}
+
+bool inside(vec3 q) {
+    return all(greaterThanEqual(q, vec3(0.0))) && q.x <= float(grid.nx - 1u) &&
+           q.y <= float(grid.ny - 1u) && q.z <= float(grid.nz - 1u);
+}
+
+bool solid_at(vec3 q) {
+    ivec3 c = clamp(ivec3(floor(q + vec3(0.5))), ivec3(0),
+                    ivec3(int(grid.nx) - 1, int(grid.ny) - 1, int(grid.nz) - 1));
+    return cell_type[uint(c.x) + uint(c.y) * grid.nx + uint(c.z) * grid.nx * grid.ny] == CELL_SOLID;
+}
+
+vec3 velocity_at(vec3 q) {
+    return vec3(sample_velocity(0u, q), sample_velocity(1u, q), sample_velocity(2u, q));
+}
+
+bool direction_at(vec3 q, out vec3 direction) {
+    if (!inside(q) || solid_at(q)) return false;
+    if (bad_real(sample_velocity(0u, q)) || bad_real(sample_velocity(1u, q)) ||
+        bad_real(sample_velocity(2u, q))) return false;
+    vec3 v = velocity_at(q);
+    float speed = length(v);
+    if (isnan(speed) || isinf(speed) || speed <= 1.0e-8) return false;
+    direction = v / speed;
+    return true;
+}
+
+float scalar_at(vec3 q, vec3 v) {
+    return length(v);
+}
+
+void main() {
+    uint seed = gl_GlobalInvocationID.x;
+    uint seed_count = seeds_x * seeds_y;
+    if (seed >= seed_count) return;
+    vec3 q = vec3(1.0, (float(seed % seeds_x) + 0.5) * float(grid.ny - 1u) / float(seeds_x),
+                  (float(seed / seeds_x) + 0.5) * float(grid.nz - 1u) / float(seeds_y));
+    bool alive = true;
+    for (uint step = 0u; step < steps; ++step) {
+        uint out_id = (seed * steps + step) * 4u;
+        points[out_id + 0u] = (q.x + 0.5) / float(grid.nx) - 0.5;
+        points[out_id + 1u] = (q.y + 0.5) / float(grid.ny) - 0.5;
+        points[out_id + 2u] = (q.z + 0.5) / float(grid.nz) - 0.5;
+        vec3 k1, k2, k3, k4;
+        if (!alive || !direction_at(q, k1)) { alive = false; points[out_id + 3u] = 0.0; continue; }
+        vec3 v = velocity_at(q);
+        points[out_id + 3u] = scalar_at(q, v);
+        vec3 p2 = q + 0.5 * step_cells * k1;
+        if (!direction_at(p2, k2)) { alive = false; continue; }
+        vec3 p3 = q + 0.5 * step_cells * k2;
+        if (!direction_at(p3, k3)) { alive = false; continue; }
+        vec3 p4 = q + step_cells * k3;
+        if (!direction_at(p4, k4)) { alive = false; continue; }
+        vec3 next = q + (step_cells / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        if (!inside(next) || solid_at(next)) { alive = false; continue; }
+        q = next;
+    }
+}

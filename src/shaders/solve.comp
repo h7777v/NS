@@ -1,0 +1,258 @@
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "types.glsl"
+#include "grid.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform GridInfo {Grid grid;};
+
+layout(set = 0, binding = 0) readonly buffer PressureBufferRead {
+    real q[];
+};
+
+layout(set = 0, binding = 1) readonly buffer VelocityXBufferRead {
+    real ux[];
+};
+
+layout(set = 0, binding = 2) readonly buffer VelocityYBufferRead {
+    real uy[];
+};
+
+layout(set = 0, binding = 3) readonly buffer VelocityZBufferRead {
+    real uz[];
+};
+
+layout(set = 0, binding = 4) writeonly buffer PressureBufferWrite {
+    real p[];
+};
+
+layout(set = 0, binding = 5) writeonly buffer VelocityXBufferWrite {
+    real vx[];
+};
+
+layout(set = 0, binding = 6) writeonly buffer VelocityYBufferWrite {
+    real vy[];
+};
+
+layout(set = 0, binding = 7) writeonly buffer VelocityZBufferWrite {
+    real vz[];
+};
+
+layout(set = 0, binding = 8) readonly buffer CellTypes {
+    uint cell_type[];
+};
+
+real get_velocity_x(uvec3 c){
+    if(c.x > grid.nx || c.y >= grid.ny || c.z >= grid.nz) return real(0.0);
+    return ux[c.x + c.y * (grid.nx + 1u) + c.z * (grid.nx + 1u) * grid.ny];
+}
+
+real get_velocity_y(uvec3 c){
+    if(c.x >= grid.nx || c.y > grid.ny || c.z >= grid.nz) return real(0.0);
+    return uy[c.x + c.y * grid.nx + c.z * grid.nx * (grid.ny + 1u)];
+}
+
+real get_velocity_z(uvec3 c){
+    if(c.x >= grid.nx || c.y >= grid.ny || c.z > grid.nz) return real(0.0);
+    return uz[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny];
+}
+
+void set_velocity_x(uvec3 c, real value){
+    vx[c.x + c.y * (grid.nx + 1u) + c.z * (grid.nx + 1u) * grid.ny] = value;
+}
+
+void set_velocity_y(uvec3 c, real value){
+    vy[c.x + c.y * grid.nx + c.z * grid.nx * (grid.ny + 1u)] = value;
+}
+
+void set_velocity_z(uvec3 c, real value){
+    vz[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny] = value;
+}
+
+real get_pressure(uvec3 c){
+    return q[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny];
+}
+
+void set_pressure(uvec3 c, real value){
+    p[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny] = value;
+}
+
+uint get_cell_type(uvec3 c){
+    return cell_type[c.x + c.y * grid.nx + c.z * grid.nx * grid.ny];
+}
+
+bool is_inside(uvec3 c){
+    return c.x < grid.nx && c.y < grid.ny && c.z < grid.nz;
+}
+
+bool is_tap(uvec3 c){
+    return is_inside(c) && get_cell_type(c) == CELL_TAP;
+}
+
+bool is_solid(uvec3 c){
+    if(!is_inside(c))return true;
+
+    uint cell = get_cell_type(c);
+
+    return cell == CELL_SOLID || cell == CELL_TAP;
+}
+
+real convection(real speed, real back, real here, real front){
+    if(speed > real(0.0)) return speed * (here - back) / grid.w;
+    return speed * (front - here) / grid.w;
+}
+
+void UpdateVelocity(uvec3 c) {
+    uvec3 xp = c + uvec3(1u, 0u, 0u);
+    uvec3 yp = c + uvec3(0u, 1u, 0u);
+    uvec3 zp = c + uvec3(0u, 0u, 1u);
+    uvec3 xm = c - uvec3(1u, 0u, 0u);
+    uvec3 ym = c - uvec3(0u, 1u, 0u);
+    uvec3 zm = c - uvec3(0u, 0u, 1u);
+
+    real vis_x = (grid.dv / grid.d) * (get_velocity_x(xp) + get_velocity_x(xm) + get_velocity_x(yp) + get_velocity_x(ym) + get_velocity_x(zp) + get_velocity_x(zm) - real(6.0) * get_velocity_x(c)) / (grid.w * grid.w);
+    real vis_y = (grid.dv / grid.d) * (get_velocity_y(xp) + get_velocity_y(xm) + get_velocity_y(yp) + get_velocity_y(ym) + get_velocity_y(zp) + get_velocity_y(zm) - real(6.0) * get_velocity_y(c)) / (grid.w * grid.w);
+    real vis_z = (grid.dv / grid.d) * (get_velocity_z(xp) + get_velocity_z(xm) + get_velocity_z(yp) + get_velocity_z(ym) + get_velocity_z(zp) + get_velocity_z(zm) - real(6.0) * get_velocity_z(c)) / (grid.w * grid.w);
+
+    if(is_tap(c) || is_tap(xm)){
+        set_velocity_x(c, grid.tap_flow);
+    } else if(is_solid(c) || is_solid(xm)){
+        set_velocity_x(c, real(0.0));
+    } else {
+        real u = get_velocity_x(c);
+        real v = real(0.25) * (get_velocity_y(xm) + get_velocity_y(c) + get_velocity_y(xm + uvec3(0u, 1u, 0u)) + get_velocity_y(yp));
+        real w = real(0.25) * (get_velocity_z(xm) + get_velocity_z(c) + get_velocity_z(xm + uvec3(0u, 0u, 1u)) + get_velocity_z(zp));
+        real con_x =
+            convection(u, get_velocity_x(xm), get_velocity_x(c), get_velocity_x(xp)) +
+            convection(v, get_velocity_x(ym), get_velocity_x(c), get_velocity_x(yp)) +
+            convection(w, get_velocity_x(zm), get_velocity_x(c), get_velocity_x(zp));
+        set_velocity_x(c, u + (vis_x - con_x) * grid.dt);
+    }
+
+    if(is_solid(c) || is_solid(ym)){
+        set_velocity_y(c, real(0.0));
+    }else{
+        real u = real(0.25) * (get_velocity_x(ym) + get_velocity_x(ym + uvec3(1u, 0u, 0u)) + get_velocity_x(c) + get_velocity_x(xp));
+        real v = get_velocity_y(c);
+        real w = real(0.25) * (get_velocity_z(ym) + get_velocity_z(c) + get_velocity_z(ym + uvec3(0u, 0u, 1u)) + get_velocity_z(zp));
+        real con_y =
+            convection(u, get_velocity_y(xm), get_velocity_y(c), get_velocity_y(xp)) +
+            convection(v, get_velocity_y(ym), get_velocity_y(c), get_velocity_y(yp)) +
+            convection(w, get_velocity_y(zm), get_velocity_y(c), get_velocity_y(zp));
+        set_velocity_y(c, v + (vis_y - con_y) * grid.dt);
+    }
+
+    if(is_solid(c) || is_solid(zm)){
+        set_velocity_z(c, real(0.0));
+    }else{
+        real u = real(0.25) * (get_velocity_x(zm) + get_velocity_x(zm + uvec3(1u, 0u, 0u)) + get_velocity_x(c) + get_velocity_x(xp));
+        real v = real(0.25) * (get_velocity_y(zm) + get_velocity_y(zm + uvec3(0u, 1u, 0u)) + get_velocity_y(c) + get_velocity_y(yp));
+        real w = get_velocity_z(c);
+        real con_z =
+            convection(u, get_velocity_z(xm), get_velocity_z(c), get_velocity_z(xp)) +
+            convection(v, get_velocity_z(ym), get_velocity_z(c), get_velocity_z(yp)) +
+            convection(w, get_velocity_z(zm), get_velocity_z(c), get_velocity_z(zp));
+        set_velocity_z(c, w + (vis_z - con_z) * grid.dt);
+    }
+
+    if(c.x == grid.nx - 1u)set_velocity_x(xp, real(0.0));
+    if(c.y == grid.ny - 1u)set_velocity_y(yp, real(0.0));
+    if(c.z == grid.nz - 1u)set_velocity_z(zp, real(0.0));
+}
+
+void UpdatePressure(uvec3 c){
+    if(((c.x + c.y + c.z + grid.time) & 1u) != 0u){
+        set_pressure(c, get_pressure(c));
+        return;
+    }
+
+    uvec3 xp = c + uvec3(1u, 0u, 0u);
+    uvec3 yp = c + uvec3(0u, 1u, 0u);
+    uvec3 zp = c + uvec3(0u, 0u, 1u);
+    uvec3 xm = c - uvec3(1u, 0u, 0u);
+    uvec3 ym = c - uvec3(0u, 1u, 0u);
+    uvec3 zm = c - uvec3(0u, 0u, 1u);
+
+    uint xpf = uint(!is_solid(xp));
+    uint ypf = uint(!is_solid(yp));
+    uint zpf = uint(!is_solid(zp));
+    uint xmf = uint(!is_solid(xm));
+    uint ymf = uint(!is_solid(ym));
+    uint zmf = uint(!is_solid(zm));
+
+    uint total = xpf + ypf + zpf + xmf + ymf + zmf;
+
+    if(total == 0u || is_solid(c) || get_cell_type(c) == CELL_DRAIN){
+        set_pressure(c, real(0.0));
+        return;
+    }
+
+    real son_p =
+        (xpf != 0u ? get_pressure(xp) : real(0.0)) +
+        (ypf != 0u ? get_pressure(yp) : real(0.0)) +
+        (zpf != 0u ? get_pressure(zp) : real(0.0)) +
+        (xmf != 0u ? get_pressure(xm) : real(0.0)) +
+        (ymf != 0u ? get_pressure(ym) : real(0.0)) +
+        (zmf != 0u ? get_pressure(zm) : real(0.0));
+
+    real son_rv =
+        get_velocity_x(c) - get_velocity_x(xp) +
+        get_velocity_y(c) - get_velocity_y(yp) +
+        get_velocity_z(c) - get_velocity_z(zp);
+
+    real new_p = (son_p + grid.d * grid.w * son_rv / grid.dt) / real(total);
+
+    set_pressure(c, get_pressure(c) + real(1.9) * (new_p - get_pressure(c)));
+}
+
+void CopyVelocity(uvec3 c){
+    uvec3 xp = c + uvec3(1u, 0u, 0u);
+    uvec3 yp = c + uvec3(0u, 1u, 0u);
+    uvec3 zp = c + uvec3(0u, 0u, 1u);
+    set_velocity_x(c, get_velocity_x(c));
+    set_velocity_y(c, get_velocity_y(c));
+    set_velocity_z(c, get_velocity_z(c));
+    if(xp.x == grid.nx) set_velocity_x(xp, get_velocity_x(xp));
+    if(yp.y == grid.ny) set_velocity_y(yp, get_velocity_y(yp));
+    if(zp.z == grid.nz) set_velocity_z(zp, get_velocity_z(zp));
+}
+
+void CorrectVelocity(uvec3 c){
+    uvec3 xp = c + uvec3(1u, 0u, 0u);
+    uvec3 yp = c + uvec3(0u, 1u, 0u);
+    uvec3 zp = c + uvec3(0u, 0u, 1u);
+    uvec3 xm = c - uvec3(1u, 0u, 0u);
+    uvec3 ym = c - uvec3(0u, 1u, 0u);
+    uvec3 zm = c - uvec3(0u, 0u, 1u);
+
+    real k = grid.dt / (grid.d * grid.w);
+
+    CopyVelocity(c);
+
+    if(is_solid(c))return;
+
+    if(!is_solid(xm))set_velocity_x(c, get_velocity_x(c) - k * (get_pressure(c) - get_pressure(xm)));
+    if(!is_solid(ym))set_velocity_y(c, get_velocity_y(c) - k * (get_pressure(c) - get_pressure(ym)));
+    if(!is_solid(zm))set_velocity_z(c, get_velocity_z(c) - k * (get_pressure(c) - get_pressure(zm)));
+}
+
+void main(){
+    uint i = gl_GlobalInvocationID.x;
+    if(i >= grid.nx * grid.ny * grid.nz)return;
+
+    uvec3 c = uvec3(i % grid.nx, (i / grid.nx) % grid.ny, i / (grid.nx * grid.ny));
+
+    if(grid.time == 0){
+        UpdateVelocity(c);
+        set_pressure(c, get_pressure(c));
+    } else if(grid.time < grid.itter - 1u){
+        UpdatePressure(c);
+        CopyVelocity(c);
+    } else {
+        CorrectVelocity(c);
+        set_pressure(c, get_pressure(c));
+    }
+}

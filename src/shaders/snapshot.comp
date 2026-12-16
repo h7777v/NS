@@ -1,0 +1,73 @@
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "types.glsl"
+#include "grid.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform SnapshotPush { Grid grid; uint step; uint inject_bad_values; };
+
+layout(set = 0, binding = 0) readonly buffer VelocityXBuffer {
+    real velocity_x[];
+};
+
+layout(set = 0, binding = 1) readonly buffer VelocityYBuffer {
+    real velocity_y[];
+};
+
+layout(set = 0, binding = 2) readonly buffer VelocityZBuffer {
+    real velocity_z[];
+};
+
+layout(set = 0, binding = 3) readonly buffer PressureBuffer {
+    real pressure[];
+};
+
+layout(set = 0, binding = 4) readonly buffer CellTypes {
+    uint cell_type[];
+};
+
+layout(set = 0, binding = 5) writeonly buffer PackedSnapshot {
+    float packed[];
+};
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint sx = grid.nx;
+    uint sy = grid.ny;
+    uint sz = grid.nz;
+    uint count = sx * sy * sz;
+    if (id >= count) return;
+
+    uvec3 sample_coord = uvec3(id % sx, (id / sx) % sy, id / (sx * sy));
+    uvec3 c = sample_coord;
+    uint cell = c.x + c.y * grid.nx + c.z * grid.nx * grid.ny;
+
+    uint ux0 = c.x + c.y * (grid.nx + 1u) + c.z * (grid.nx + 1u) * grid.ny;
+    uint ux1 = ux0 + 1u;
+    uint uy0 = c.x + c.y * grid.nx + c.z * grid.nx * (grid.ny + 1u);
+    uint uy1 = uy0 + grid.nx;
+    uint uz0 = c.x + c.y * grid.nx + c.z * grid.nx * grid.ny;
+    uint uz1 = uz0 + grid.nx * grid.ny;
+
+    packed[5u * id + 0u] = float(real(0.5) * (velocity_x[ux0] + velocity_x[ux1]));
+    packed[5u * id + 1u] = float(real(0.5) * (velocity_y[uy0] + velocity_y[uy1]));
+    packed[5u * id + 2u] = float(real(0.5) * (velocity_z[uz0] + velocity_z[uz1]));
+    packed[5u * id + 3u] = float(pressure[cell]);
+    packed[5u * id + 4u] = float(cell_type[cell]);
+
+    if (inject_bad_values != 0u && grid.nx >= 8u && grid.ny >= 8u && grid.nz >= 4u) {
+        uint y = grid.ny / 8u;
+        uint z = grid.nz / 4u;
+        uint ids[4] = uint[4](grid.nx / 8u + y * grid.nx + z * grid.nx * grid.ny,
+                              grid.nx / 4u + y * grid.nx + z * grid.nx * grid.ny,
+                              (3u * grid.nx) / 8u + y * grid.nx + z * grid.nx * grid.ny,
+                              grid.nx / 2u + y * grid.nx + z * grid.nx * grid.ny);
+        if (id == ids[0]) packed[5u * id] = uintBitsToFloat(0x7fc00001u);
+        if (id == ids[1]) packed[5u * id + 1u] = uintBitsToFloat(0x7f800000u);
+        if (id == ids[2]) packed[5u * id + 2u] = uintBitsToFloat(0x7fc00001u);
+        if (id == ids[3]) packed[5u * id + 3u] = uintBitsToFloat(0x7f800000u);
+    }
+}
