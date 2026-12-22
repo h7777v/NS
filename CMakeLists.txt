@@ -115,37 +115,42 @@ target_compile_definitions(ns PRIVATE
 
 set(NS_PYTHON_OUTPUTS)
 
-foreach(NS_PYTHON_FILE IN LISTS NS_PYTHON)
-    set(NS_PYTHON_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/python/${NS_PYTHON_FILE}")
+foreach(PYTHON IN LISTS NS_PYTHON)
+    get_filename_component(NAME "${PYTHON}" NAME)
 
     add_custom_command(
-        OUTPUT "${NS_PYTHON_OUTPUT}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/python"
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/python/${NAME}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "${CMAKE_CURRENT_BINARY_DIR}/python"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/${NS_PYTHON_FILE}"
-            "${NS_PYTHON_OUTPUT}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${NS_PYTHON_FILE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${PYTHON}"
+            "${CMAKE_CURRENT_BINARY_DIR}/python/${NAME}"
+        DEPENDS "${PYTHON}"
         VERBATIM
     )
 
-    list(APPEND NS_PYTHON_OUTPUTS "${NS_PYTHON_OUTPUT}")
+    list(APPEND NS_PYTHON_OUTPUTS
+        "${CMAKE_CURRENT_BINARY_DIR}/python/${NAME}"
+    )
 endforeach()
 
 add_custom_target(ns_python DEPENDS ${NS_PYTHON_OUTPUTS})
+add_dependencies(ns ns_python)
 
-if(NS_SERVER)
-    add_library(ray SHARED
-        src/cpu/ray.c
-    )
+add_library(ray SHARED
+    src/cpu/ray.c
+)
 
-    add_library(voxelizer STATIC
-        src/cpu/voxelizer.c
-    )
+add_library(voxelizer STATIC
+    src/cpu/voxelizer.c
+)
 
-    target_compile_definitions(voxelizer PRIVATE
-        NS_PYTHON_DIR="${CMAKE_CURRENT_SOURCE_DIR}/python"
-        NS_VOXELIZER_BIN="$<TARGET_FILE:ray>"
-    )
+target_compile_definitions(voxelizer PRIVATE
+    NS_PYTHON_DIR="${CMAKE_CURRENT_BINARY_DIR}/python"
+    NS_VOXELIZER_BIN="$<TARGET_FILE:ray>"
+)
 
+target_link_libraries(voxelizer PRIVATE Python3::Python)
 
-endif()
+target_link_libraries(ns PRIVATE voxelizer)
+add_dependencies(ns ray ns_python)

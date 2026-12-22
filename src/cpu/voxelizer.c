@@ -1,4 +1,16 @@
+#ifdef _DEBUG
+#undef _DEBUG
+#define NS_RESTORE_DEBUG
+#endif
+
 #include <Python.h>
+
+#ifdef NS_RESTORE_DEBUG
+#define _DEBUG
+#undef NS_RESTORE_DEBUG
+#endif
+
+#include "voxelizer.h"
 
 #include <stdint.h>
 #include <stdio.h>

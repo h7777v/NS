@@ -1,6 +1,7 @@
 #include "gpu/gpu.h"
 
 #include "grid.h"
+#include "voxelizer.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #ifdef NS_VIEWER
 #include "visualizer.h"
 #include <memory>
@@ -70,7 +73,7 @@ Fields create_fields(gpu::Context& context, uint32_t nx, uint32_t ny, uint32_t n
     };
 }
 
-gpu::Buffer create_cell_types(gpu::Context& context, uint32_t nx, uint32_t ny, uint32_t nz){
+gpu::Buffer create_cell_types(gpu::Context& context, uint32_t nx, uint32_t ny, uint32_t nz, const std::vector<uint8_t>& object){
     std::vector<uint32_t> types(size_t{nx} * ny * nz, cell_fluid);
     const uint32_t cx = (nx - 16) / 2;
     const uint32_t cy = (ny - 16) / 2;
@@ -81,6 +84,7 @@ gpu::Buffer create_cell_types(gpu::Context& context, uint32_t nx, uint32_t ny, u
                 uint32_t& t = types[i + size_t{nx} * (j + size_t{ny} * k)];
                 if (i == 0) t = cell_tap;
                 else if (i == nx - 1) t = cell_drain;
+                else if (!object.empty()) { if (object[i + size_t{nx} * (j + size_t{ny} * k)]) t = cell_solid; }
                 else if (i >= cx && i < cx + 16 && j >= cy && j < cy + 16 && k >= cz && k < cz + 16) t = cell_solid;
             }
     const size_t bytes = types.size() * sizeof(uint32_t);
@@ -96,6 +100,23 @@ gpu::Buffer create_cell_types(gpu::Context& context, uint32_t nx, uint32_t ny, u
     context.upload(buffer, types.data(), bytes);
     return buffer;
 }*/
+
+// Voxelise an STL with voxelizer.c / voxelizer.py. Returns nx * ny * nz cells, 1 = solid.
+std::vector<uint8_t> voxelise_object(const std::string& path, double length, double cell_size, uint32_t nx, uint32_t ny, uint32_t nz){
+    if (!ns_python_init())
+        throw std::runtime_error("could not start Python");
+    NSVoxelResult result;
+    if (!ns_load_mesh("voxelizer", path.c_str(), length, int(nx), int(ny), int(nz), cell_size, "-y", -1.0, 1, &result)) {
+        ns_python_shutdown();
+        throw std::runtime_error("could not voxelise " + path);
+    }
+    std::vector<uint8_t> voxels(result.voxels, result.voxels + result.voxel_count);
+    if (!result.watertight)
+        std::fprintf(stderr, "warning: %s is not watertight\n", path.c_str());
+    ns_voxel_result_free(&result);
+    ns_python_shutdown();
+    return voxels;
+}
 
 bool has_nan(gpu::Context& context, gpu::Buffer buffer, size_t elements, const char* name) {
     std::vector<gpu::real> data(elements);
@@ -122,6 +143,8 @@ int main(int argc, char** argv){
     bool capture_screenshot = false;
     bool test_invalid = false;
     size_t steps = 30000000;
+    std::string object;
+    double object_length = 0.0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--visualize") == 0)
             visualize = true;
@@ -129,6 +152,16 @@ int main(int argc, char** argv){
             capture_screenshot = true;
         else if (std::strcmp(argv[i], "--test-invalid") == 0)
             test_invalid = true;
+        else if (std::strcmp(argv[i], "--object") == 0 && i + 1 < argc)
+            object = argv[++i];
+        else if (std::strcmp(argv[i], "--length") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            object_length = std::strtod(argv[++i], &end);
+            if (!end || *end || !(object_length > 0.0)) {
+                std::fprintf(stderr, "--length requires a positive number of metres\n");
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
             char* end = nullptr;
             const unsigned long long parsed = std::strtoull(argv[++i], &end, 10);
@@ -149,6 +182,10 @@ int main(int argc, char** argv){
         return 2;
     }
 #endif
+    if (object_length > 0.0 && object.empty()) {
+        std::fprintf(stderr, "--length requires --object\n");
+        return 2;
+    }
     if (capture_screenshot && !visualize) {
         std::fprintf(stderr, "--screenshot requires --visualize\n");
         return 2;
@@ -158,12 +195,16 @@ int main(int argc, char** argv){
         return 2;
     }
 
-    uint32_t nx = 128;
+    uint32_t nx = 512;
     uint32_t ny = 128;
     uint32_t nz = 128;
     uint64_t threads = nx * ny * nz;
+    constexpr double cell_size = 0.001;
 
     try {
+        std::vector<uint8_t> object_voxels;
+        if (!object.empty())
+            object_voxels = voxelise_object(object, object_length, cell_size, nx, ny, nz);
 #ifdef NS_VIEWER
         std::unique_ptr<ns::Visualizer> visualizer;
         if (visualize) visualizer = std::make_unique<ns::Visualizer>(nx, ny, nz);
@@ -180,7 +221,7 @@ int main(int argc, char** argv){
 
         Fields fields_read = create_fields(context, nx, ny, nz);
         Fields fields_write = create_fields(context, nx, ny, nz);
-        gpu::Buffer cell_type = create_cell_types(context, nx, ny, nz);
+        gpu::Buffer cell_type = create_cell_types(context, nx, ny, nz, object_voxels);
 
 #ifdef NS_VIEWER
         constexpr uint64_t snap_every = 9990; // multiple of itter
@@ -223,7 +264,7 @@ int main(int argc, char** argv){
         GridInfo grid{
             0.000002f,
             nx, ny, nz,
-            0.001f,
+            static_cast<gpu::real>(cell_size),
             1.225f,
             1.81e-5,
             0,

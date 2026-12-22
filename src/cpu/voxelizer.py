@@ -5,7 +5,7 @@ import trimesh
 
 FRONT_TO_MINUS_X = {"-x": 0.0, "+x": 180.0, "+y": 90.0, "-y": -90.0}
 
-def load_mesh(path: str, actual_length: float, bin_path: str, nx: int, ny: int, nz: int, res: float, front: str = "-y", x0: float = -1.0, ground: bool = True):
+def load_mesh(path: str, actual_length: float, bin_path: str, nx: int, ny: int, nz: int, res: float, front: str = "-y", x0: float = -1.0, ground: bool = True, up: str = "y"):
     mesh = trimesh.load(path, force="mesh")
 
     if not isinstance(mesh, trimesh.Trimesh):
@@ -14,13 +14,35 @@ def load_mesh(path: str, actual_length: float, bin_path: str, nx: int, ny: int, 
     watertight = bool(mesh.is_watertight)
 
     mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(FRONT_TO_MINUS_X[front]), [0.0, 0.0, 1.0]))
-    mesh.apply_scale(actual_length / mesh.extents[0])
+
+    if up == "y":
+        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(-90.0), [1.0, 0.0, 0.0]))
+
+    mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0]))
+
+    if actual_length > 0.0:
+        mesh.apply_scale(actual_length / mesh.extents[0])
+    else:
+        mesh.apply_scale(0.001)
 
     x0 = 0.25 * nx if x0 < 0 else x0
-    corner = np.array([x0 * res,
-                       (ny * res - mesh.extents[1]) / 2,
-                       0.0 if ground else (nz * res - mesh.extents[2]) / 2])
-    mesh.apply_translation(corner - mesh.bounds[0] + [0.0, 1.3e-7, 2.1e-7])
+    if up == "y":
+        corner = np.array(
+            [
+                x0 * res,
+                ny * res - mesh.extents[1] if ground else (ny * res - mesh.extents[1]) / 2,
+                (nz * res - mesh.extents[2]) / 2
+            ]
+        )
+    else:
+        corner = np.array(
+            [
+                x0 * res,
+                (ny * res - mesh.extents[1]) / 2,
+                0.0 if ground else (nz * res - mesh.extents[2]) / 2
+            ]
+        )
+    mesh.apply_translation(corner - mesh.bounds[0] + [0.0, -1.3e-7 if ground and up == "y" else 1.3e-7, 2.1e-7])
 
     top = mesh.bounds[1] / res
     if top[0] > nx - 3 or top[1] > ny or top[2] > nz:
