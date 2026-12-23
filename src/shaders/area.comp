@@ -1,0 +1,81 @@
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "types.glsl"
+#include "grid.glsl"
+
+struct Data {
+    uint nx;
+    uint ny;
+    uint nz;
+
+    real w;
+
+    uint dir;
+};
+
+layout(local_size_x = 256) in;
+
+shared bool local_area_buffer[gl_WorkGroupSize.x];
+
+layout(push_constant) uniform GridInfo {Data data;};
+
+layout(set = 0, binding = 0) readonly buffer CellTypes {
+    uint cell_type[];
+};
+
+layout(set = 0, binding = 1) buffer AreaBuffer {
+    real area_buffer[];
+};
+
+bool is_solid(uvec3 c) {
+    return cell_type[c.x + c.y * data.nx + c.z * data.nx * data.ny] == CELL_SOLID;
+}
+
+bool row(uvec3 c, uvec3 d, uint l){
+    for(uint unusedname = 0; unusedname < l; unusedname++){
+        if(is_solid(c))return true;
+        c += d;
+    }
+    return false;
+}
+
+void main(){
+    uint i = gl_GlobalInvocationID.x;
+    uint j = gl_LocalInvocationIndex;
+
+    uint l;
+    uvec3 d;
+    uvec3 c;
+    uint r;
+    if(data.dir == 0){
+        l = data.nx;
+        d = uvec3(1, 0, 0);
+        c = uvec3(0, i % data.ny, i / data.ny);
+        r = data.ny * data.nz;
+    }else if(data.dir == 1){
+        l = data.ny;
+        d = uvec3(0, 1, 0);
+        c = uvec3(i % data.nx, 0, i / data.nx);
+        r = data.nx * data.nz;
+    }else{
+        l = data.nz;
+        d = uvec3(0, 0, 1);
+        c = uvec3(i % data.nx, i / data.nx, 0);
+        r = data.nx * data.ny;
+    }
+
+    if(i >= r)local_area_buffer[j] = false;
+    else local_area_buffer[j] = row(c, d, l);
+
+    barrier();
+
+    if(j == 0){
+        real local_area = 0;
+        for(uint e = 0; e < gl_WorkGroupSize.x; e++){
+            local_area += real(local_area_buffer[e]) * data.w * data.w;
+        }
+        area_buffer[gl_WorkGroupID.x] = local_area;
+    }
+}

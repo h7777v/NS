@@ -268,7 +268,7 @@ int main(int argc, char** argv){
             1.225f,
             1.81e-5,
             0,
-            30, 
+            120, 
             9.23f
         };
 #ifdef NS_VIEWER
@@ -447,9 +447,46 @@ int main(int argc, char** argv){
         gpu::Buffer tda = create_field3(context, nx * ny * nz / 256);
         gpu::Buffer mv = create_field3(context, nx * ny * nz / 256);
 
+        gpu::Buffer areaX = create_field(context, ny * nz / 256);
+        gpu::Buffer areaY = create_field(context, nx * nz / 256);
+        gpu::Buffer areaZ = create_field(context, nx * ny / 256);
+
         gpu::Kernel kernelRes = context.create_kernel(NS_SHADER_DIR "/res.comp.spv", 9, sizeof(GridInfo));
+        gpu::Kernel kernelArea = context.create_kernel(NS_SHADER_DIR "/area.comp.spv", 2, sizeof(AreaData));
+
+        AreaData area_data{
+            grid.nx, 
+            grid.ny, 
+            grid.nz, 
+            grid.w, 
+            0
+        };
         
-        gpu::real tdx = 0.0f, tdy = 0.0f, tdz = 0.0f, v_maxx = 0.0f, v_maxy = 0.0f, v_maxz = 0.0f;
+        gpu::real tdx = 0.0f, tdy = 0.0f, tdz = 0.0f, pdx = 0.0f, pdy = 0.0f, pdz = 0.0f, vdx = 0.0f, vdy = 0.0f, vdz = 0.0f, v_maxx = 0.0f, v_maxy = 0.0f, v_maxz = 0.0f, ax = 0.0f, ay = 0.0f, az = 0.0f;
+
+        std::vector<gpu::real> areaX_vec(ny * nz / 256);
+        std::vector<gpu::real> areaY_vec(nx * nz / 256);
+        std::vector<gpu::real> areaZ_vec(nx * ny / 256);
+
+        context.dispatch(kernelArea, {
+            cell_type, 
+            areaX
+        }, {gpu::group_count(threads, 256)}, &area_data);
+        context.sync();
+        context.download(areaX, areaX_vec.data(), areaX_vec.size() * sizeof(gpu::real));
+        area_data.dir = 1;
+        context.dispatch(kernelArea, {
+            cell_type, 
+            areaY
+        }, {gpu::group_count(threads, 256)}, &area_data);
+        context.sync();
+        context.download(areaY, areaY_vec.data(), areaY_vec.size() * sizeof(gpu::real));
+        area_data.dir = 2;
+        context.dispatch(kernelArea, {
+            cell_type, 
+            areaZ
+        }, {gpu::group_count(threads, 256)}, &area_data);
+        context.download(areaZ, areaZ_vec.data(), areaZ_vec.size() * sizeof(gpu::real));
 
         context.dispatch(kernelRes, {
             fields_read.pressure,
@@ -465,22 +502,79 @@ int main(int argc, char** argv){
 
         context.sync();
 
-        std::vector<gpu::real> data(nx * ny * nz / 256 * 4);
-        std::vector<gpu::real> data1(nx * ny * nz / 256 * 4);
-        context.download(tda, data.data(), data.size() * sizeof(gpu::real));
-        context.download(mv, data1.data(), data1.size() * sizeof(gpu::real));
+        std::vector<gpu::real> maxv_vec(nx * ny * nz / 256 * 4);
+        std::vector<gpu::real> td_vec(nx * ny * nz / 256 * 4);
+        std::vector<gpu::real> pd_vec(nx * ny * nz / 256 * 4);
+        std::vector<gpu::real> vd_vec(nx * ny * nz / 256 * 4);
+        context.download(mv, maxv_vec.data(), maxv_vec.size() * sizeof(gpu::real));
+        context.download(tda, td_vec.data(), td_vec.size() * sizeof(gpu::real));
+        context.download(pda, pd_vec.data(), pd_vec.size() * sizeof(gpu::real));
+        context.download(vda, vd_vec.data(), vd_vec.size() * sizeof(gpu::real));
 
-        for (size_t i = 0; i < nx * ny * nz / 256; i++) {
-            tdx += data[4 * i + 0];
-            tdy += data[4 * i + 1];
-            tdz += data[4 * i + 2];
-            v_maxx = v_maxx > data1[4 * i + 0] ? v_maxx : data1[4 * i + 0];
-            v_maxy = v_maxy > data1[4 * i + 1] ? v_maxy : data1[4 * i + 1];
-            v_maxz = v_maxz > data1[4 * i + 2] ? v_maxz : data1[4 * i + 2];
+        for(size_t i = 0; i < nx * ny * nz / 256; i++) {
+            tdx += td_vec[4 * i + 0];
+            tdy += td_vec[4 * i + 1];
+            tdz += td_vec[4 * i + 2];
+            pdx += pd_vec[4 * i + 0];
+            pdy += pd_vec[4 * i + 1];
+            pdz += pd_vec[4 * i + 2];
+            vdx += vd_vec[4 * i + 0];
+            vdy += vd_vec[4 * i + 1];
+            vdz += vd_vec[4 * i + 2];
+            v_maxx = v_maxx > maxv_vec[4 * i + 0] ? v_maxx : maxv_vec[4 * i + 0];
+            v_maxy = v_maxy > maxv_vec[4 * i + 1] ? v_maxy : maxv_vec[4 * i + 1];
+            v_maxz = v_maxz > maxv_vec[4 * i + 2] ? v_maxz : maxv_vec[4 * i + 2];
         }
 
+        for(auto i : areaX_vec)ax += i;
+        for(auto i : areaY_vec)ay += i;
+        for(auto i : areaZ_vec)az += i;
+
         std::printf("%s: simulation finished (fp%d)\n", context.device_name(), int(8 * sizeof(gpu::real)));
-        std::printf("Total drag x: %f\nTotal drag y: %f\nTotal drag z: %f\nFastest velocity x: %f\nFastest velocity y: %f\nFastest velocity z: %f\n", tdx, tdy, tdz, v_maxx, v_maxy, v_maxz);
+        std::printf(
+            "Total drag x: %f\n"
+            "Total drag y: %f\n"
+            "Total drag z: %f\n"
+            "Total pressure drag x: %f\n"
+            "Total pressure drag y: %f\n"
+            "Total pressure drag z: %f\n"
+            "Total viscous drag x: %f\n"
+            "Total viscous drag y: %f\n"
+            "Total viscous drag z: %f\n"
+            "PV drag ratio x: %f\n"
+            "PV drag ratio y: %f\n"
+            "PV drag ratio z: %f\n"
+            "Projection area x: %f\n"
+            "Projection area y: %f\n"
+            "Projection area z: %f\n"
+            "Cd: %f\n"
+            "Cl: %f\n"
+            "Cs: %f\n"
+            "Fastest velocity x: %f\n"
+            "Fastest velocity y: %f\n"
+            "Fastest velocity z: %f\n", 
+            tdx, 
+            tdy, 
+            tdz, 
+            pdx, 
+            pdy, 
+            pdz, 
+            vdx, 
+            vdy, 
+            vdz, 
+            pdx / vdx, 
+            pdy / vdy, 
+            pdz / vdz, 
+            ax, 
+            ay, 
+            az, 
+            (2 * tdx) / (grid.d * grid.tap_flow * grid.tap_flow * ax), 
+            (2 * tdy) / (grid.d * grid.tap_flow * grid.tap_flow * ay), 
+            (2 * tdz) / (grid.d * grid.tap_flow * grid.tap_flow * az), 
+            v_maxx, 
+            v_maxy, 
+            v_maxz
+        );
     #ifdef NS_VIEWER
         if (visualizer) visualizer->set_drag(static_cast<float>(tdx));
         while (visualizer && visualizer->open()) {

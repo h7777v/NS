@@ -53,6 +53,7 @@ set(NS_PYTHON
 set(NS_SHADERS
     src/shaders/res.comp
     src/shaders/solve.comp
+    src/shaders/area.comp
 )
 
 if(NS_VIEWER)

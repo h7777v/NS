@@ -25,3 +25,13 @@ struct GridInfo {
 
     gpu::real tap_flow;
 };
+
+struct AreaData {
+    uint32_t nx;
+    uint32_t ny;
+    uint32_t nz;
+
+    gpu::real w;
+
+    uint32_t dir;
+};
